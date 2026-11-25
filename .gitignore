@@ -1,0 +1,32 @@
+# --- Windows ---
+Thumbs.db
+Desktop.ini
+*:Zone.Identifier
+$RECYCLE.BIN/
+
+# --- 一時ファイル (どの階層でも) ---
+**/tmp/
+
+# --- Python / uv ---
+__pycache__/
+*.py[cod]
+*$py.class
+dist/
+build/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.pytest_tmp/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- このツールが例外的に個別venvを持つ場合 ---
+.venv/
+
+# --- 秘匿情報 ---
+.env
+.env.*
+*.local

@@ -1,0 +1,33 @@
+[project]
+name = "policy_check"
+version = "0.1.0"
+description = "FortiGateのpolicy lookup APIで送信元/宛先のフルメッシュ通信可否を確認するCLIツール"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "common",
+    "niquests>=3.15",
+]
+
+[project.scripts]
+policy_check = "policy_check.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/policy_check"]
+
+[tool.uv.sources]
+common = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+# Windows環境の %TEMP%\pytest-of-<user> 権限問題回避(他ツールと同じ対策)
+addopts = "--basetemp=.pytest_tmp"
