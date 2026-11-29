@@ -1,12 +1,19 @@
 [project]
 name = "policy_check"
 version = "0.1.0"
-description = "FortiGateのpolicy lookup APIで送信元/宛先のフルメッシュ通信可否を確認するCLIツール"
+description = "FortiGateのポリシー照合(lookup)と試験PCからの実通信による疎通試験(probe)を行うCLIツール"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "common",
+    "net_config",
     "niquests>=3.15",
+    # probe: 結果マトリクス+ログの画面表示
+    "rich>=13",
+    # probe: DNS試験(送信元IP・DNSサーバを明示指定して問い合わせる)
+    "dnspython>=2.7",
+    # probe: HTTPS試験で受信した証明書のissuerを取り出す
+    "cryptography>=44",
 ]
 
 [project.scripts]
@@ -21,6 +28,7 @@ packages = ["src/policy_check"]
 
 [tool.uv.sources]
 common = { workspace = true }
+net_config = { workspace = true }
 
 [dependency-groups]
 dev = [

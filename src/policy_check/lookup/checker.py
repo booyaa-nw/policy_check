@@ -6,12 +6,12 @@ import ipaddress
 import logging
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
-from policy_check.fortios import ApiAuthError, ApiConnectionError, ApiError, FortiGateApi
-from policy_check.targets import Protocol, Source, TargetList
+from net_config.ftnt.fgt.api import ApiAuthError, ApiConnectionError, ApiError, FortiGateApi
+from policy_check.lookup.targets import Protocol, Source, TargetList
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,8 @@ class PolicyChecker:
             self._route_cache[dst] = intf
         return intf
 
-    def check_one(self, src: Source, dst: ipaddress.IPv4Address, proto: Protocol) -> CheckResult:
+    def check_one(self, src: Source, dst: ipaddress.IPv4Address | str, proto: Protocol) -> CheckResult:
+        """1件照合する. dst はIPアドレスまたはFQDN(FQDNはFortiGate側で名前解決される)."""
         dst_s = str(dst)
         dst_if = self._dst_interface(dst_s)
 
@@ -130,45 +131,66 @@ class PolicyChecker:
         *,
         workers: int = 4,
         on_progress: Callable[[int, int], None] | None = None,
+        on_result: Callable[[int, CheckResult], None] | None = None,
     ) -> list[CheckResult]:
+        """送信元 x 宛先 x プロトコル のフルメッシュで照合する."""
         jobs = [(s, d, p) for s in targets.sources for d in targets.destinations for p in protocols]
+        return self.run_jobs(jobs, workers=workers, on_progress=on_progress, on_result=on_result)
+
+    def run_jobs(
+        self,
+        jobs: list[tuple[Source, ipaddress.IPv4Address | str, Protocol]],
+        *,
+        workers: int = 4,
+        on_progress: Callable[[int, int], None] | None = None,
+        on_result: Callable[[int, CheckResult], None] | None = None,
+    ) -> list[CheckResult]:
+        """(送信元, 宛先, プロトコル) の一覧を照合し、入力順で結果を返す.
+
+        `on_progress` と `on_result(ジョブ番号, 結果)` は呼び出し元のスレッドで、完了した順に呼ぶ。
+        """
         total = len(jobs)
         logger.debug("policy lookup を %d 件実行します (workers=%d)", total, workers)
-        done = 0
-        lock = threading.Lock()
         abort = threading.Event()
 
-        def task(job: tuple[Source, ipaddress.IPv4Address, Protocol]) -> CheckResult:
-            nonlocal done
+        def task(job: tuple[Source, ipaddress.IPv4Address | str, Protocol]) -> CheckResult:
             if abort.is_set():
                 raise _Aborted
             try:
-                r = self.check_one(*job)
+                return self.check_one(*job)
             except ApiError:
                 # 認証/接続エラーは継続しても無駄なので残りのジョブを打ち切る
                 abort.set()
                 raise
-            with lock:
-                done += 1
-                if on_progress:
-                    on_progress(done, total)
-            return r
 
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futures = [pool.submit(task, j) for j in jobs]
-            results: list[CheckResult] = []
-            first_error: BaseException | None = None
-            for f in futures:  # 入力順で結果を集める
-                try:
-                    results.append(f.result())
-                except _Aborted:
-                    continue
-                except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
-            if first_error is not None:
-                raise first_error
-            return results
+        results: dict[int, CheckResult] = {}
+        first_error: BaseException | None = None
+        pool = ThreadPoolExecutor(max_workers=max(1, workers))
+        try:
+            futures = {pool.submit(task, j): i for i, j in enumerate(jobs)}
+            pending = set(futures)
+            while pending:
+                # Ctrl+C を受け付けられるよう、短いタイムアウトで待つ
+                finished, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for f in sorted(finished, key=futures.__getitem__):
+                    i = futures[f]
+                    try:
+                        results[i] = f.result()
+                    except _Aborted:
+                        continue
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                    if on_result:
+                        on_result(i, results[i])
+                    if on_progress:
+                        on_progress(len(results), total)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+        if first_error is not None:
+            raise first_error
+        return [results[i] for i in sorted(results)]
 
 
 class _Aborted(Exception):

@@ -7,11 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from policy_check.checker import CheckResult, PolicyChecker
-from policy_check.cli import RESULT_HEADER, main, output_path, parse_protocols, write_results
+from policy_check.lookup.checker import CheckResult, PolicyChecker
+from policy_check.cli import main
+from policy_check.lookup.command import RESULT_HEADER, output_path, parse_protocols, write_results
 from policy_check.config import ConfigError, load_fginfo
-from policy_check.fortios import ApiAuthError, ApiError
-from policy_check.targets import (
+from net_config.ftnt.fgt.api import ApiAuthError, ApiError
+from policy_check.lookup.targets import (
     Protocol,
     TargetFileError,
     load_targets,
