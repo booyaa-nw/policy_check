@@ -6,6 +6,7 @@ FortiGate のポリシーを 2 つの方法で確認するツール。
 |---|---|
 | `policy_check lookup` | FortiGate の policy lookup API で「設定上どのポリシーに当たるか」を **送信元セグメント × 宛先のフルメッシュ** で照合する |
 | `policy_check probe` | 試験PC（Windows + Hyper-V）の試験vNIC を VLAN 切替で各セグメントに接続し、**実パケット** で疎通を確認する |
+| `policy_check setup` | probe を使う試験PCの準備。USB NIC のドライバー確認、vSwitch の有効化・物理 NIC へのバインド・解除（[setup](#setupvswitch試験vnic-の準備と解除)） |
 
 設計の詳細は [docs/policy-check-design.md](docs/policy-check-design.md) を参照。
 `verify`（lookup と probe の突き合わせ）は Phase 3 で実装予定。
@@ -229,12 +230,19 @@ WAN/internet IF: `ping` のみ追加。**WAN に https は追加しない**）�
 * Windows Pro / Enterprise / Server で Hyper-V を有効にする。**管理者として起動した PowerShell** から実行する。
 * 試験用の物理NIC を L2SW の trunk ポートに接続する。ドライバの「Priority & VLAN」を有効にし、物理NIC側の VLAN ID は 0 のままにする。
 * FortiGate の API へは **管理NIC（WiFi または別NIC）** で到達できるようにする（試験vNIC は使わない）。
-* 外部 vSwitch と試験vNIC を作る（ツールでは作らない。存在チェックのみ）。
+* 外部 vSwitch と試験vNIC を作る。**`policy_check setup` で作れる**（[下記](#setupvswitch試験vnic-の準備と解除)）。probe 自体は、存在チェックのみ行う。
 * 作る前に、試験用 NIC の現在の IP 設定を控えておく（[通常の NIC に戻す](#試験pc-を通常の-nic-に戻す)ときに使う）。
+  `policy_check setup` の画面にも、物理NICの現在の設定が表示される。
+* **USB 接続の NIC は、VLAN タグが付かず（または外れて）通信できないことがある。**
+  VLAN ID を設定してもタグ無しで送信され、スイッチで別の VLAN に入った事例がある（Windows 標準のドライバーを使用）。
+  原因がドライバーかアダプタ自体かは機種によるが、まずメーカー提供の最新ドライバーに更新して試す。
+  確認方法: 試験用 NIC を VLAN 付きで接続して通信し、L2SW の MAC アドレステーブルで、PC の MAC がそのVLANに載るかを見る（元の VLAN のままならタグが付いていない）。
 
 ```powershell
 Get-NetIPConfiguration -InterfaceAlias "<試験用NIC名>"
 ```
+
+手動で作る場合は次のとおり（`policy_check setup` と同じ結果になる）。
 
 ```powershell
 # 試験用NIC(例: "<試験用NIC名>")専用の外部vSwitch。
@@ -245,6 +253,48 @@ Get-VMNetworkAdapter -ManagementOS
 ```
 
 vSwitch 名を別の名前にした場合は `--vnic <その名前>` を指定する。
+
+### setup（vSwitch・試験vNIC の準備と解除）
+
+vSwitch と物理 NIC のバインド・解除は、操作を誤ると接続できなくなりやすいので、対話形式で行える。
+FortiGate には接続しない。**管理者として起動した PowerShell** から実行する。
+
+```powershell
+policy_check setup                      # メニューから選ぶ
+policy_check setup --action status      # 状態の表示だけ
+policy_check setup --vnic <vSwitch名>   # 既定は probe(probe の --vnic と同じ値)
+```
+
+起動すると、最初に次を表示する。
+
+1. **USB NIC のドライバーの注意**: USB NIC のアダプタ名・モデル名・メーカー・ドライバー提供元・バージョン・日付・USB ID。
+   提供元が `Microsoft`（Windows 標準）の場合は、メーカー提供の最新版への更新を促す。
+   物理 NIC 側に VLAN ID が設定されている場合や、`Priority & VLAN` が無効な場合も表示する。
+2. **Hyper-V と vSwitch の状態**: 管理サービス(vmms)、vSwitch の有無・種類・バインド先の物理 NIC、試験vNIC の有無、
+   物理 NIC の一覧（状態・IPv4・バインド済みの vSwitch）。
+
+続けて、次の操作を選ぶ。変更する内容は一覧で表示し、確認（`y`）してから実行する。
+
+| 操作 | 内容 |
+|---|---|
+| 状態を再確認する | 上の 2 を再表示する |
+| 無効なものを有効にする | vmms が停止していれば開始 / 試験vNIC `vEthernet (<名前>)` や物理 NIC が無効なら有効化 / `vms_pp`（Hyper-V 拡張仮想スイッチ）が無効なら有効化 / 試験vNIC が無ければ作成。**Hyper-V の機能そのものが無い場合**は、有効化のコマンドを案内する（再起動が必要なため、ツールでは行わない） |
+| 物理 NIC を選んで vSwitch にバインドする | 一覧から物理 NIC を選び、vSwitch を作成（既存なら付け替え）して試験vNIC を作る。無線(Wi-Fi/Bluetooth)と、ほかの vSwitch にバインド済みの NIC は選べない。デフォルトゲートウェイを持つ NIC（管理用の可能性）は、一覧で注意を表示する。物理 NIC 側の VLAN ID が設定されていれば未設定に戻し、`Priority & VLAN` が無効なら有効にする |
+| バインドを解除し、物理 NIC を DHCP で使える状態に戻す | vSwitch を削除し、TCP/IP を有効に、`vms_pp` を無効にして、固定 IP・デフォルトゲートウェイ・DNS を消して DHCP にする。物理 NIC 側の VLAN ID が設定されていれば未設定に戻す。最後に DHCP でアドレスを取得する（取得できなくても、DHCP サーバーが無いセグメントでは正常） |
+
+メニューを使わずに 1 つの操作だけ行うこともできる。
+
+```powershell
+policy_check setup --action bind --nic "<試験用NIC名>"
+policy_check setup --action unbind -y
+```
+
+注意:
+
+* バインド・解除の間は、数秒〜数十秒ネットワークが切れる。管理用の NIC（FortiGate の API に使うもの）を選ばない。
+* `probe` が異常終了していた場合は、先に `probe --recover` を実行する（vSwitch を削除すると、試験vNIC の復元ができなくなる）。
+* Hyper-V の応答が遅い PC では、状態の確認や vSwitch の作成・削除に数十秒かかることがある（`policy_check` は進行状況を表示する）。
+* `Remove-VMSwitch` などを直接実行する手順は、[試験PC を通常の NIC に戻す](#試験pc-を通常の-nic-に戻す)にもある。
 
 ### 使い方
 
@@ -564,10 +614,14 @@ IF に `https` を追加したことで FortiOS が GUI 用の自己署名証明
 * **FG の IF 宛ての通信がセッションに出るか**（確認した実行では、FG の IF 宛ての通信はログで確認した）
 * 実際の端末での全画面表示（Ctrl+C を含む）
 * `--full-restore`（コンフィグのリストア）、`--recover`、static の IP 重複時の動作
+* **`policy_check setup`**（2026-12-02 追加）: 状態の取得スクリプトと、vSwitch の作成・付け替え・削除、物理 NIC の初期化は、
+  PowerShell の構文チェックと、管理者権限なしでの NIC 情報の取得だけを確認した。
+  管理者権限での状態取得、バインド、解除は実機で未確認。まず `policy_check setup --action status`（変更なし）で確認すること。
 
 ### 試験PC を通常の NIC に戻す
 
-試験が終わって試験用 NIC を普段の用途に戻すときは、**管理者として起動した PowerShell** で次の手順を行う。
+試験が終わって試験用 NIC を普段の用途に戻すときは、**`policy_check setup` の「バインドを解除し、物理 NIC を DHCP で使える状態に戻す」**
+（[setup](#setupvswitch試験vnic-の準備と解除)）で行える。手動で行う場合は、**管理者として起動した PowerShell** で次の手順を行う。
 (以下の `<試験用NIC名>` は試験用の物理 NIC の名前に置き換える)
 
 **0. 試験が異常終了していた場合は、先に `--recover` を実行する**(FortiGate の allowaccess を戻すため。

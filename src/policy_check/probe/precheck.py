@@ -114,7 +114,7 @@ def check_host(result: PrecheckResult, *, admin: bool, vnic_state: Any, vnic_nam
         return
     if vnic_state is None or not getattr(vnic_state, "exists", False):
         result.add(cat, vnic_name, "試験vNIC", vnic_name, "なし", Level.NG,
-                   "Add-VMNetworkAdapter -ManagementOS で作成してください(README参照)")
+                   "`policy_check setup` で vSwitch と試験vNICを作成してください(README参照)")
         result.fatal = True
         return
     result.add(cat, vnic_name, "試験vNIC", vnic_name, f"{vnic_state.alias} (vSwitch={vnic_state.switch})", Level.OK)
