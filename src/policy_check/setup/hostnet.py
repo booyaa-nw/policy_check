@@ -295,8 +295,17 @@ def enable_nic_step(nic_name: str) -> Step:
                 f"Enable-NetAdapter -Name {ps_quote(nic_name)} -Confirm:$false", timeout=120)
 
 
-def diagnose(snap: Snapshot, name: str) -> list[Issue]:
-    """vSwitch `name` とその周辺の問題点(無効・未バインド等)を洗い出す."""
+def add_vnic_step(switch: str, vnic: str) -> Step:
+    return Step(f"vSwitch「{switch}」に試験vNIC「{vnic}」(管理OS用の仮想NIC)を作成する",
+                f"Add-VMNetworkAdapter -ManagementOS -Name {ps_quote(vnic)} -SwitchName {ps_quote(switch)}",
+                timeout=SLOW_TIMEOUT)
+
+
+def diagnose(snap: Snapshot, switch: str, vnic: str) -> list[Issue]:
+    """vSwitch `switch` と試験vNIC `vnic` の周辺の問題点(無効・未バインド等)を洗い出す.
+
+    vSwitch は test_pc_setting と共用する(既定 booyaa-sw)ので、試験vNIC は vSwitch と別の名前になる。
+    """
     issues: list[Issue] = []
     if not snap.hyperv_cmdlets:
         issues.append(Issue(
@@ -319,16 +328,20 @@ def diagnose(snap: Snapshot, name: str) -> list[Issue]:
         issues.append(Issue(f"Hyper-V の情報を取得できません: {snap.vm_error}", fatal=True))
         return issues
 
-    sw = snap.switch(name)
+    sw = snap.switch(switch)
+    on = snap.mgmt_vnics.get(vnic)
     if sw is None:
-        issues.append(Issue(f"vSwitch「{name}」がありません(「物理NICをvSwitchにバインド」で作成できます)"))
+        msg = f"vSwitch「{switch}」がありません(「物理NICをvSwitchにバインド」で作成できます)"
+        if on:
+            msg += f"。試験vNIC「{vnic}」は vSwitch「{on}」にあります(旧版の構成。バインドすると「{switch}」へ移します)"
+        issues.append(Issue(msg))
         return issues
 
     nic = snap.nic_of_switch(sw)
     if sw.switch_type.lower() != "external":
-        issues.append(Issue(f"vSwitch「{name}」は {sw.switch_type} です(物理NICにバインドされていません)"))
+        issues.append(Issue(f"vSwitch「{switch}」は {sw.switch_type} です(物理NICにバインドされていません)"))
     elif nic is None:
-        issues.append(Issue(f"vSwitch「{name}」がバインドしている物理NICを特定できません({sw.description})"))
+        issues.append(Issue(f"vSwitch「{switch}」がバインドしている物理NICを特定できません({sw.description})"))
     else:
         if nic.is_disabled:
             issues.append(Issue(f"バインド先の物理NIC「{nic.name}」が無効です", enable_nic_step(nic.name)))
@@ -337,18 +350,17 @@ def diagnose(snap: Snapshot, name: str) -> list[Issue]:
                 f"物理NIC「{nic.name}」の Hyper-V 拡張仮想スイッチ(vms_pp)が無効です",
                 Step(f"「{nic.name}」の vms_pp を有効にする",
                      f"Enable-NetAdapterBinding -Name {ps_quote(nic.name)} -ComponentID vms_pp")))
-    if name not in snap.mgmt_vnics:
+    if on is None:
         if sw.switch_type.lower() == "external":
-            if not sw.allow_mgmt_os:
-                step = Step("vSwitch に管理OS用の仮想NICを追加できるようにする",
-                            f"Set-VMSwitch -Name {ps_quote(name)} -AllowManagementOS $true", timeout=SLOW_TIMEOUT)
-            else:
-                step = Step(f"管理OS用の仮想NIC「{name}」を作成する",
-                            f"Add-VMNetworkAdapter -ManagementOS -Name {ps_quote(name)} -SwitchName {ps_quote(name)}",
-                            timeout=SLOW_TIMEOUT)
-            issues.append(Issue(f"試験vNIC(管理OS用の仮想NIC)「{name}」がありません", step))
+            issues.append(Issue(f"試験vNIC(管理OS用の仮想NIC)「{vnic}」がありません", add_vnic_step(switch, vnic)))
+    elif on != switch:
+        issues.append(Issue(
+            f"試験vNIC「{vnic}」が別の vSwitch「{on}」につながっています",
+            Step(f"試験vNIC「{vnic}」を vSwitch「{switch}」につなぎ替える",
+                 f"Connect-VMNetworkAdapter -ManagementOS -Name {ps_quote(vnic)} -SwitchName {ps_quote(switch)}",
+                 timeout=SLOW_TIMEOUT)))
     else:
-        alias = snap.veth_alias(name)
+        alias = snap.veth_alias(vnic)
         status = snap.veth.get(alias, "")
         if status.lower() == "disabled":
             issues.append(Issue(f"{alias} が無効です", enable_nic_step(alias)))
@@ -366,8 +378,11 @@ def _vlan_prop_reset_step(nic: NicInfo) -> Step:
         timeout=120)
 
 
-def plan_bind(snap: Snapshot, nic: NicInfo, name: str) -> list[Step]:
-    """物理NIC `nic` を vSwitch `name` にバインドする手順."""
+def plan_bind(snap: Snapshot, nic: NicInfo, switch: str, vnic: str) -> list[Step]:
+    """物理NIC `nic` に vSwitch `switch` を作り(既存ならつなぎ替え)、試験vNIC `vnic` をつなぐ手順.
+
+    vSwitch は -AllowManagementOS $false で作る(test_pc_setting と同じ。物理NIC自体のタグ無しの通信には使わない)。
+    """
     steps: list[Step] = []
     n = ps_quote(nic.name)
     if nic.is_disabled:
@@ -380,25 +395,25 @@ def plan_bind(snap: Snapshot, nic: NicInfo, name: str) -> list[Step]:
                           timeout=120))
     if steps:  # いずれもアダプタが再起動する。vSwitch の作成・付け替えの前に戻るのを待つ
         steps.append(wait_nic_step(nic.name))
-    sw = snap.switch(name)
-    vname = ps_quote(name)
+    sw = snap.switch(switch)
+    sname = ps_quote(switch)
     if sw is None:
-        steps.append(Step(f"vSwitch「{name}」を作成し、「{nic.name}」にバインドする",
-                          f"New-VMSwitch -Name {vname} -NetAdapterName {n} -AllowManagementOS $true | Out-Null",
+        steps.append(Step(f"vSwitch「{switch}」を作成し、「{nic.name}」にバインドする",
+                          f"New-VMSwitch -Name {sname} -NetAdapterName {n} -AllowManagementOS $false | Out-Null",
                           timeout=SLOW_TIMEOUT))
     else:
         owner = snap.nic_of_switch(sw)
         if sw.switch_type.lower() != "external" or owner is None or owner.name != nic.name:
-            steps.append(Step(f"既存の vSwitch「{name}」のバインド先を「{nic.name}」に変更する",
-                              f"Set-VMSwitch -Name {vname} -NetAdapterName {n} -AllowManagementOS $true",
-                              timeout=SLOW_TIMEOUT))
-        elif not sw.allow_mgmt_os:
-            steps.append(Step("vSwitch に管理OS用の仮想NICを追加できるようにする",
-                              f"Set-VMSwitch -Name {vname} -AllowManagementOS $true", timeout=SLOW_TIMEOUT))
-        if name not in snap.mgmt_vnics and sw.allow_mgmt_os and owner is not None and owner.name == nic.name:
-            steps.append(Step(f"管理OS用の仮想NIC「{name}」を作成する",
-                              f"Add-VMNetworkAdapter -ManagementOS -Name {vname} -SwitchName {vname}",
-                              timeout=SLOW_TIMEOUT))
+            # -AllowManagementOS は指定しない($false にすると、ほかの仮想NICも消える)
+            steps.append(Step(f"既存の vSwitch「{switch}」のバインド先を「{nic.name}」に変更する",
+                              f"Set-VMSwitch -Name {sname} -NetAdapterName {n}", timeout=SLOW_TIMEOUT))
+    on = snap.mgmt_vnics.get(vnic)
+    if on is None:
+        steps.append(add_vnic_step(switch, vnic))
+    elif on != switch:
+        steps.append(Step(f"試験vNIC「{vnic}」を vSwitch「{switch}」につなぎ替える",
+                          f"Connect-VMNetworkAdapter -ManagementOS -Name {ps_quote(vnic)} -SwitchName {sname}",
+                          timeout=SLOW_TIMEOUT))
     return steps
 
 
@@ -413,15 +428,25 @@ def clear_ipv4_script(alias: str) -> str:
     )
 
 
-def plan_unbind(snap: Snapshot, name: str, nic: NicInfo | None) -> list[Step]:
-    """vSwitch `name` を削除し、物理NIC `nic` を通常(DHCP)の状態に戻す手順.
+def plan_unbind(snap: Snapshot, switch: str, nic: NicInfo | None, vnic: str) -> list[Step]:
+    """試験vNIC `vnic` を削除し、vSwitch `switch` を削除して物理NIC `nic` を通常(DHCP)の状態に戻す手順.
 
-    vSwitch が無いときは、物理NICの初期化だけを行う(nic 指定が必要)。
+    vSwitch にほかの仮想NIC(test_pc_setting の VLAN など)が残っているときは、試験vNIC だけを削除し、
+    vSwitch と物理NICはそのままにする。vSwitch が無いときは、物理NICの初期化だけを行う(nic 指定が必要)。
+    DHCP は設定するだけで、アドレスの取得は待たない(解除するときは LAN ケーブルを外していることが多いため)。
     """
     steps: list[Step] = []
-    if snap.switch(name) is not None:
-        steps.append(Step(f"vSwitch「{name}」を削除する(試験vNIC「vEthernet ({name})」も一緒に削除されます)",
-                          f"Remove-VMSwitch -Name {ps_quote(name)} -Force", timeout=SLOW_TIMEOUT))
+    if snap.mgmt_vnics.get(vnic) == switch:
+        steps.append(Step(f"試験vNIC「vEthernet ({vnic})」を削除する",
+                          f"Remove-VMNetworkAdapter -ManagementOS -Name {ps_quote(vnic)}", timeout=SLOW_TIMEOUT))
+    others = sorted(v for v, s in snap.mgmt_vnics.items() if s == switch and v != vnic)
+    if snap.switch(switch) is not None:
+        if others:
+            steps.append(Step(f"vSwitch「{switch}」は、ほかの仮想NIC({', '.join(others)})が使っているため残す",
+                              "$null"))
+            return steps
+        steps.append(Step(f"vSwitch「{switch}」を削除する",
+                          f"Remove-VMSwitch -Name {ps_quote(switch)} -Force", timeout=SLOW_TIMEOUT))
     if nic is None:
         return steps
     n = ps_quote(nic.name)
@@ -442,10 +467,6 @@ def plan_unbind(snap: Snapshot, name: str, nic: NicInfo | None) -> list[Step]:
         clear_ipv4_script(nic.name)
         + f";Set-NetIPInterface -InterfaceAlias {n} -AddressFamily IPv4 -Dhcp Enabled"
         + f";Set-DnsClientServerAddress -InterfaceAlias {n} -ResetServerAddresses"))
-    steps.append(Step(f"「{nic.name}」のリースを解放する", exe=("ipconfig", "/release", nic.name),
-                      ignore_error=True))
-    steps.append(Step(f"「{nic.name}」で DHCP からアドレスを取得する", exe=("ipconfig", "/renew", nic.name),
-                      timeout=90, ignore_error=True))
     return steps
 
 
@@ -459,7 +480,7 @@ class NicChoice:
     notes: tuple[str, ...] = ()
 
 
-def nic_choices(snap: Snapshot, name: str) -> list[NicChoice]:
+def nic_choices(snap: Snapshot, name: str) -> list[NicChoice]:  # name: vSwitch 名
     """バインド先として選べる物理NICの一覧(選べないものも理由付きで返す)."""
     out: list[NicChoice] = []
     for n in snap.nics:

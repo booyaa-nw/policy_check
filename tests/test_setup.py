@@ -23,6 +23,7 @@ from policy_check.setup.hostnet import (
     plan_unbind,
 )
 
+SW, VN = "booyaa-sw", "probe"
 G_USB = "{11111111-1111-1111-1111-111111111111}"
 G_PCI = "{22222222-2222-2222-2222-222222222222}"
 G_WIFI = "{33333333-3333-3333-3333-333333333333}"
@@ -53,12 +54,12 @@ def data(**kw: Any) -> dict[str, Any]:
     return d
 
 
-def switch(name: str = "probe", guid: str = G_USB, typ: str = "External", mgmt: bool = True) -> dict[str, Any]:
+def switch(name: str = "booyaa-sw", guid: str = G_USB, typ: str = "External", mgmt: bool = True) -> dict[str, Any]:
     return {"name": name, "type": typ, "desc": "Generic USB Ethernet Adapter", "guids": [guid], "mgmt": mgmt}
 
 
 def bound_data(**kw: Any) -> dict[str, Any]:
-    d = data(switches=[switch()], mgmt_vnics=[{"name": "probe", "switch": "probe"}],
+    d = data(switches=[switch()], mgmt_vnics=[{"name": "probe", "switch": "booyaa-sw"}],
              veth=[{"name": "vEthernet (probe)", "status": "Up"}])
     d["nics"][0]["vms_pp"] = True
     d.update(kw)
@@ -72,11 +73,11 @@ def test_parse_snapshot_basic() -> None:
     snap = parse_snapshot(bound_data())
     usb = snap.nic("イーサネット 2")
     assert usb is not None and usb.is_usb and usb.hw_id == "VID_1234&PID_5678"
-    sw = snap.switch("probe")
+    sw = snap.switch("booyaa-sw")
     assert sw is not None and snap.nic_of_switch(sw) is usb
     assert snap.switch_of_nic(usb) is sw
     assert snap.switch_of_nic(snap.nics[1]) is None
-    assert snap.mgmt_vnics == {"probe": "probe"}
+    assert snap.mgmt_vnics == {"probe": "booyaa-sw"}
     assert snap.veth_alias("probe") == "vEthernet (probe)"
 
 
@@ -90,7 +91,7 @@ def test_parse_snapshot_single_item_is_dict() -> None:
     d["nics"]["ipv4"] = "192.0.2.10/24"
     snap = parse_snapshot(d)
     assert len(snap.nics) == 1 and snap.nics[0].ipv4 == ("192.0.2.10/24",)
-    assert len(snap.switches) == 1 and snap.mgmt_vnics == {"probe": "probe"} and len(snap.veth) == 1
+    assert len(snap.switches) == 1 and snap.mgmt_vnics == {"probe": "booyaa-sw"} and len(snap.veth) == 1
 
 
 def test_parse_snapshot_guid_normalization_and_description_fallback() -> None:
@@ -125,18 +126,18 @@ def test_nic_properties() -> None:
 # 診断
 # ----------------------------------------------------------------------
 def test_diagnose_healthy() -> None:
-    assert diagnose(parse_snapshot(bound_data()), "probe") == []
+    assert diagnose(parse_snapshot(bound_data()), SW, VN) == []
 
 
 def test_diagnose_hyperv_missing_is_fatal_with_manual() -> None:
-    issues = diagnose(parse_snapshot(data(hyperv_cmdlets=False)), "probe")
+    issues = diagnose(parse_snapshot(data(hyperv_cmdlets=False)), SW, VN)
     assert len(issues) == 1 and issues[0].fatal and issues[0].step is None
     assert "Microsoft-Hyper-V-All" in issues[0].manual
 
 
 @pytest.mark.parametrize("start, expect_set_service", [("Manual", False), ("Disabled", True)])
 def test_diagnose_vmms_stopped(start: str, expect_set_service: bool) -> None:
-    issues = diagnose(parse_snapshot(data(vmms={"status": "Stopped", "start": start})), "probe")
+    issues = diagnose(parse_snapshot(data(vmms={"status": "Stopped", "start": start})), SW, VN)
     assert len(issues) == 1 and issues[0].fatal and issues[0].step is not None
     script = issues[0].step.script
     assert "Start-Service -Name vmms" in script
@@ -144,12 +145,12 @@ def test_diagnose_vmms_stopped(start: str, expect_set_service: bool) -> None:
 
 
 def test_diagnose_vm_error() -> None:
-    issues = diagnose(parse_snapshot(data(vm_error="権限がありません")), "probe")
+    issues = diagnose(parse_snapshot(data(vm_error="権限がありません")), SW, VN)
     assert issues[0].fatal and "権限がありません" in issues[0].message
 
 
 def test_diagnose_no_switch() -> None:
-    issues = diagnose(parse_snapshot(data()), "probe")
+    issues = diagnose(parse_snapshot(data()), SW, VN)
     assert len(issues) == 1 and not issues[0].fatal and issues[0].step is None
     assert "ありません" in issues[0].message
 
@@ -158,7 +159,7 @@ def test_diagnose_vms_pp_disabled_and_nic_disabled_and_veth_disabled() -> None:
     d = bound_data(veth=[{"name": "vEthernet (probe)", "status": "Disabled"}])
     d["nics"][0]["vms_pp"] = False
     d["nics"][0]["status"] = "Disabled"
-    scripts = [i.step.script for i in diagnose(parse_snapshot(d), "probe") if i.step]
+    scripts = [i.step.script for i in diagnose(parse_snapshot(d), SW, VN) if i.step]
     assert any("Enable-NetAdapter -Name 'イーサネット 2'" in s for s in scripts)
     assert any("Enable-NetAdapterBinding -Name 'イーサネット 2' -ComponentID vms_pp" in s for s in scripts)
     assert any("Enable-NetAdapter -Name 'vEthernet (probe)'" in s for s in scripts)
@@ -166,17 +167,29 @@ def test_diagnose_vms_pp_disabled_and_nic_disabled_and_veth_disabled() -> None:
 
 def test_diagnose_mgmt_vnic_missing() -> None:
     d = bound_data(mgmt_vnics=[], veth=[])
-    issues = diagnose(parse_snapshot(d), "probe")
+    issues = diagnose(parse_snapshot(d), SW, VN)
     assert len(issues) == 1 and issues[0].step is not None
-    assert "Add-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'probe'" in issues[0].step.script
-    d["switches"][0]["mgmt"] = False
-    issues = diagnose(parse_snapshot(d), "probe")
-    assert "Set-VMSwitch -Name 'probe' -AllowManagementOS $true" in issues[0].step.script  # type: ignore[union-attr]
+    assert "Add-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'booyaa-sw'" in issues[0].step.script
+
+
+def test_diagnose_vnic_on_old_switch() -> None:
+    """旧版の構成(vSwitch「probe」に試験vNIC「probe」)からの移行."""
+    d = data(switches=[switch(name="probe")], mgmt_vnics=[{"name": "probe", "switch": "probe"}])
+    issues = diagnose(parse_snapshot(d), SW, VN)
+    assert len(issues) == 1 and "旧版" in issues[0].message
+
+
+def test_diagnose_vnic_on_other_switch_is_reconnected() -> None:
+    d = bound_data(switches=[switch(), switch(name="probe", guid=G_PCI)],
+                   mgmt_vnics=[{"name": "probe", "switch": "probe"}])
+    issues = diagnose(parse_snapshot(d), SW, VN)
+    assert any(i.step and "Connect-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'booyaa-sw'"
+               in i.step.script for i in issues)
 
 
 def test_diagnose_internal_switch_is_reported() -> None:
-    d = data(switches=[switch(typ="Internal")], mgmt_vnics=[{"name": "probe", "switch": "probe"}])
-    msgs = [i.message for i in diagnose(parse_snapshot(d), "probe")]
+    d = data(switches=[switch(typ="Internal")], mgmt_vnics=[{"name": "probe", "switch": "booyaa-sw"}])
+    msgs = [i.message for i in diagnose(parse_snapshot(d), SW, VN)]
     assert any("Internal" in m for m in msgs)
 
 
@@ -185,43 +198,55 @@ def test_diagnose_internal_switch_is_reported() -> None:
 # ----------------------------------------------------------------------
 def test_plan_bind_new_switch() -> None:
     snap = parse_snapshot(data())
-    steps = plan_bind(snap, snap.nics[0], "probe")
-    assert len(steps) == 1
-    assert steps[0].script == "New-VMSwitch -Name 'probe' -NetAdapterName 'イーサネット 2' -AllowManagementOS $true | Out-Null"
+    steps = plan_bind(snap, snap.nics[0], SW, VN)
+    assert [s.script for s in steps] == [
+        "New-VMSwitch -Name 'booyaa-sw' -NetAdapterName 'イーサネット 2' -AllowManagementOS $false | Out-Null",
+        "Add-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'booyaa-sw'",
+    ]
     assert steps[0].timeout >= 300
+
+
+def test_plan_bind_existing_shared_switch_only_adds_vnic() -> None:
+    """test_pc_setting が作った vSwitch(booyaa-sw)に、試験vNIC だけを追加する."""
+    d = bound_data(mgmt_vnics=[{"name": "booyaa-v10", "switch": "booyaa-sw"}])
+    snap = parse_snapshot(d)
+    steps = plan_bind(snap, snap.nics[0], SW, VN)
+    assert [s.script for s in steps] == ["Add-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'booyaa-sw'"]
 
 
 def test_plan_bind_resets_phys_vlan_and_enables_priority_vlan() -> None:
     d = data()
     d["nics"][0].update(vlan_id_prop="100", prio_vlan=0, status="Disabled")
     snap = parse_snapshot(d)
-    steps = plan_bind(snap, snap.nics[0], "probe")
+    steps = plan_bind(snap, snap.nics[0], SW, VN)
     scripts = [s.script for s in steps]
     assert scripts[0].startswith("Enable-NetAdapter")
     assert "Reset-NetAdapterAdvancedProperty -Name 'イーサネット 2' -DisplayName $p.DisplayName" in scripts[1]
     assert "-RegistryKeyword '*PriorityVLANTag' -RegistryValue 3" in scripts[2]
     # アダプタが再起動する手順の後、vSwitch を作る前に戻るのを待つ
     assert "Get-NetAdapter -Name 'イーサネット 2'" in scripts[3] and "Start-Sleep" in scripts[3]
-    assert scripts[-1].startswith("New-VMSwitch") and len(scripts) == 5
+    assert scripts[-2].startswith("New-VMSwitch") and scripts[-1].startswith("Add-VMNetworkAdapter")
+    assert len(scripts) == 6
 
 
 def test_plan_bind_no_change_when_already_bound() -> None:
     snap = parse_snapshot(bound_data())
-    assert plan_bind(snap, snap.nics[0], "probe") == []
+    assert plan_bind(snap, snap.nics[0], SW, VN) == []
 
 
 def test_plan_bind_rebinds_existing_switch_to_another_nic() -> None:
     snap = parse_snapshot(bound_data())
-    steps = plan_bind(snap, snap.nics[1], "probe")
+    steps = plan_bind(snap, snap.nics[1], SW, VN)
     assert [s.script.split(" ")[0] for s in steps] == ["Set-VMSwitch"]
     assert "-NetAdapterName 'イーサネット'" in steps[0].script
+    assert "AllowManagementOS" not in steps[0].script  # $false にするとほかの仮想NICが消える
 
 
 def test_plan_bind_quotes_names() -> None:
     d = data()
     d["nics"][0]["name"] = "NIC'1"
     snap = parse_snapshot(d)
-    assert "-NetAdapterName 'NIC''1'" in plan_bind(snap, snap.nics[0], "probe")[0].script
+    assert "-NetAdapterName 'NIC''1'" in plan_bind(snap, snap.nics[0], SW, VN)[0].script
 
 
 def test_wait_steps_quote_nic_name_in_throw_message() -> None:
@@ -229,9 +254,9 @@ def test_wait_steps_quote_nic_name_in_throw_message() -> None:
     d = data()
     d["nics"][0].update(name="NIC'1", status="Disabled")
     snap = parse_snapshot(d)
-    wait = next(s for s in plan_bind(snap, snap.nics[0], "probe") if "Start-Sleep" in s.script)
+    wait = next(s for s in plan_bind(snap, snap.nics[0], SW, VN) if "Start-Sleep" in s.script)
     assert "throw 'アダプタ「NIC''1」が使える状態に戻りませんでした'" in wait.script
-    wait = next(s for s in plan_unbind(snap, "probe", snap.nics[0]) if "Get-NetIPInterface" in s.script)
+    wait = next(s for s in plan_unbind(snap, SW, snap.nics[0], VN) if "Get-NetIPInterface" in s.script)
     assert "throw 'アダプタ「NIC''1」の IPv4 インターフェイスが戻りませんでした'" in wait.script
 
 
@@ -239,35 +264,47 @@ def test_plan_unbind_full() -> None:
     d = bound_data()
     d["nics"][0].update(vlan_id_prop="100", dhcp=False, ipv4=["192.0.2.50/24"], gateways=["192.0.2.1"])
     snap = parse_snapshot(d)
-    sw = snap.switch("probe")
+    sw = snap.switch(SW)
     assert sw is not None
-    steps = plan_unbind(snap, "probe", snap.nic_of_switch(sw))
+    steps = plan_unbind(snap, SW, snap.nic_of_switch(sw), VN)
     scripts = [s.script or " ".join(s.exe) for s in steps]
-    assert scripts[0] == "Remove-VMSwitch -Name 'probe' -Force"
+    assert scripts[0] == "Remove-VMNetworkAdapter -ManagementOS -Name 'probe'"
+    assert scripts[1] == "Remove-VMSwitch -Name 'booyaa-sw' -Force"
     assert any("Enable-NetAdapterBinding -Name 'イーサネット 2' -ComponentID ms_tcpip,ms_tcpip6" in s for s in scripts)
     assert any("Disable-NetAdapterBinding" in s and "vms_pp" in s for s in scripts)
     assert any("Reset-NetAdapterAdvancedProperty" in s for s in scripts)
     assert any("-Dhcp Enabled" in s and "-ResetServerAddresses" in s and "Remove-NetIPAddress" in s for s in scripts)
-    assert scripts[-2:] == ["ipconfig /release イーサネット 2", "ipconfig /renew イーサネット 2"]
+    # DHCP を設定したところで終わる(LAN ケーブルを外していることが多いので、アドレスの取得は待たない)
+    assert "-Dhcp Enabled" in scripts[-1] and not any(s.startswith("ipconfig") for s in scripts)
     # Remove-VMSwitch の後にアダプタ、DHCP設定の前に IPv4 インターフェイスの復帰を待つ
-    assert "Get-NetAdapter -Name 'イーサネット 2'" in scripts[1]
+    assert "Get-NetAdapter -Name 'イーサネット 2'" in scripts[2]
     dhcp = next(i for i, s in enumerate(scripts) if "-Dhcp Enabled" in s)
     assert "Get-NetIPInterface -InterfaceAlias 'イーサネット 2'" in scripts[dhcp - 1] and "throw" in scripts[dhcp - 1]
     assert dhcp > next(i for i, s in enumerate(scripts) if "Reset-NetAdapterAdvancedProperty" in s)
     assert "'RegVlanID','VlanID'" in next(s for s in scripts if "Reset-NetAdapterAdvancedProperty" in s)
-    assert steps[-1].ignore_error and steps[-2].ignore_error and not steps[0].ignore_error
+    assert not any(s.ignore_error for s in steps)
+
+
+def test_plan_unbind_keeps_shared_switch() -> None:
+    """vSwitch に test_pc_setting の仮想NICが残っていれば、試験vNIC だけを消す."""
+    d = bound_data(mgmt_vnics=[{"name": "probe", "switch": "booyaa-sw"}, {"name": "booyaa-v10", "switch": "booyaa-sw"}])
+    snap = parse_snapshot(d)
+    steps = plan_unbind(snap, SW, snap.nics[0], VN)
+    assert steps[0].script == "Remove-VMNetworkAdapter -ManagementOS -Name 'probe'"
+    assert not any("Remove-VMSwitch" in s.script or "Dhcp" in s.script for s in steps)
+    assert "booyaa-v10" in steps[-1].desc
 
 
 def test_plan_unbind_without_switch_only_initializes_nic() -> None:
     snap = parse_snapshot(data())
-    steps = plan_unbind(snap, "probe", snap.nics[0])
+    steps = plan_unbind(snap, SW, snap.nics[0], VN)
     assert not any("Remove-VMSwitch" in s.script for s in steps)
-    assert plan_unbind(snap, "probe", None) == []
+    assert plan_unbind(snap, SW, None, VN) == []
 
 
 def test_plan_unbind_internal_switch_removes_only() -> None:
     snap = parse_snapshot(data(switches=[switch(typ="Internal")]))
-    steps = plan_unbind(snap, "probe", None)
+    steps = plan_unbind(snap, SW, None, VN)
     assert len(steps) == 1 and "Remove-VMSwitch" in steps[0].script
 
 
@@ -277,12 +314,12 @@ def test_plan_unbind_internal_switch_removes_only() -> None:
 def test_nic_choices() -> None:
     d = data(switches=[switch(name="other", guid=G_PCI)])
     d["nics"][1]["has_default_route"] = True
-    ch = {c.nic.name: c for c in nic_choices(parse_snapshot(d), "probe")}
+    ch = {c.nic.name: c for c in nic_choices(parse_snapshot(d), SW)}
     assert ch["イーサネット 2"].selectable and any("Windows標準" in n for n in ch["イーサネット 2"].notes)
     assert not ch["Wi-Fi"].selectable
     assert not ch["イーサネット"].selectable and "other" in ch["イーサネット"].notes[0]
     d = data()
-    ch = {c.nic.name: c for c in nic_choices(parse_snapshot(d), "probe")}
+    ch = {c.nic.name: c for c in nic_choices(parse_snapshot(d), SW)}
     assert ch["イーサネット"].selectable and any("デフォルトゲートウェイ" in n for n in ch["イーサネット"].notes)
 
 
@@ -303,14 +340,14 @@ def test_driver_warning_without_usb() -> None:
 
 
 def test_format_status() -> None:
-    text = "\n".join(format_status(parse_snapshot(bound_data()), "probe"))
+    text = "\n".join(format_status(parse_snapshot(bound_data()), SW, VN))
     assert "vmms" in text and "バインド先の物理NIC: イーサネット 2" in text and "vEthernet (probe)」: あり(Up)" in text
-    text = "\n".join(format_status(parse_snapshot(data()), "probe"))
-    assert "[vSwitch「probe」]\n  なし" in text
-    assert "Hyper-V が有効になっていません" in "\n".join(format_status(parse_snapshot(data(hyperv_cmdlets=False)), "probe"))
+    text = "\n".join(format_status(parse_snapshot(data()), SW, VN))
+    assert "[vSwitch「booyaa-sw」]\n  なし" in text
+    assert "Hyper-V が有効になっていません" in "\n".join(format_status(parse_snapshot(data(hyperv_cmdlets=False)), SW, VN))
     d = data()
     d["nics"][0].update(vlan_id_prop="100", prio_vlan=1)
-    text = "\n".join(format_status(parse_snapshot(d), "probe"))
+    text = "\n".join(format_status(parse_snapshot(d), SW, VN))
     assert "VLAN ID(100)" in text and "Priority & VLAN が無効" in text
 
 
@@ -357,7 +394,7 @@ class FakeIO:
 
 
 def session(host: FakeHost, io: FakeIO, *, yes: bool = False, interactive: bool = True) -> SetupSession:
-    return SetupSession(host, "probe", io, assume_yes=yes, interactive=interactive)  # type: ignore[arg-type]
+    return SetupSession(host, SW, io, assume_yes=yes, interactive=interactive, vnic=VN)  # type: ignore[arg-type]
 
 
 def test_status_action_shows_driver_warning_first() -> None:
@@ -376,7 +413,10 @@ def test_non_interactive_without_action_only_shows_status() -> None:
 def test_bind_interactive_choose_and_confirm() -> None:
     host, io = FakeHost([data(), bound_data()]), FakeIO(["1", "y"])
     assert session(host, io).run("bind", None) == EXIT_OK
-    assert host.scripts == ["New-VMSwitch -Name 'probe' -NetAdapterName 'イーサネット 2' -AllowManagementOS $true | Out-Null"]
+    assert host.scripts == [
+        "New-VMSwitch -Name 'booyaa-sw' -NetAdapterName 'イーサネット 2' -AllowManagementOS $false | Out-Null",
+        "Add-VMNetworkAdapter -ManagementOS -Name 'probe' -SwitchName 'booyaa-sw'",
+    ]
     assert "Windows標準ドライバー" in io.text  # 確認画面の注意
     assert "バインド先の物理NIC: イーサネット 2" in io.text  # 実行後の状態
 
@@ -396,7 +436,7 @@ def test_bind_declined() -> None:
 def test_bind_with_nic_option_and_yes() -> None:
     host, io = FakeHost([data(), bound_data()]), FakeIO()
     assert session(host, io, yes=True, interactive=False).run("bind", "イーサネット 2") == EXIT_OK
-    assert len(host.scripts) == 1 and io.prompts == []
+    assert len(host.scripts) == 2 and io.prompts == []
 
 
 def test_bind_non_interactive_requires_yes() -> None:
@@ -427,8 +467,9 @@ def test_bind_step_failure_stops_and_reports() -> None:
 def test_unbind_removes_switch_and_resets_nic() -> None:
     host, io = FakeHost([bound_data(), data()]), FakeIO(["y"])
     assert session(host, io).run("unbind", None) == EXIT_OK
-    assert host.scripts[0] == "Remove-VMSwitch -Name 'probe' -Force"
-    assert host.exes == [["ipconfig", "/release", "イーサネット 2"], ["ipconfig", "/renew", "イーサネット 2"]]
+    assert host.scripts[:2] == ["Remove-VMNetworkAdapter -ManagementOS -Name 'probe'",
+                                "Remove-VMSwitch -Name 'booyaa-sw' -Force"]
+    assert host.exes == []  # DHCP の取得は待たない
     assert "probe --recover" in io.text
 
 
@@ -438,12 +479,6 @@ def test_unbind_shows_previous_static_settings() -> None:
     host, io = FakeHost([d, data()]), FakeIO()
     assert session(host, io, yes=True).run("unbind", None) == EXIT_OK
     assert "固定 192.0.2.50/24 / GW 192.0.2.1" in io.text
-
-
-def test_unbind_dhcp_failure_is_informational() -> None:
-    host, io = FakeHost([bound_data(), data()], exe_rc=1), FakeIO()
-    assert session(host, io, yes=True).run("unbind", None) == EXIT_OK
-    assert "DHCP サーバーが無い場合" in io.text
 
 
 def test_unbind_without_switch_chooses_nic() -> None:
@@ -457,7 +492,7 @@ def test_unbind_rejects_nic_bound_to_other_switch() -> None:
     d = data(switches=[switch(name="other")])
     host, io = FakeHost([d]), FakeIO()
     assert session(host, io, yes=True).run("unbind", "イーサネット 2") == EXIT_INPUT
-    assert "--vnic other" in io.text and host.scripts == []
+    assert "--switch other" in io.text and host.scripts == []
 
 
 def test_enable_fixes_issues_after_confirmation() -> None:
@@ -496,3 +531,4 @@ def test_cli_registers_setup() -> None:
     assert (args.action, args.nic, args.yes, args.vnic) == ("bind", "x", True, "v")
     assert args.debug_log is None and args.verbose is False  # main() が setup_logging で参照する
     assert build_parser().parse_args(["setup"]).vnic == "probe"
+    assert build_parser().parse_args(["setup"]).switch == "booyaa-sw"

@@ -245,14 +245,20 @@ Get-NetIPConfiguration -InterfaceAlias "<試験用NIC名>"
 手動で作る場合は次のとおり（`policy_check setup` と同じ結果になる）。
 
 ```powershell
-# 試験用NIC(例: "<試験用NIC名>")専用の外部vSwitch。
-# -AllowManagementOS $true で、vSwitch と同じ名前の管理OS用仮想NIC(= 試験vNIC)が1つ作られる
-New-VMSwitch -Name probe -NetAdapterName "<試験用NIC名>" -AllowManagementOS $true
+# 試験用NIC(例: "<試験用NIC名>")の外部vSwitch。test_pc_setting と共用する名前(booyaa-sw)にする
+New-VMSwitch -Name booyaa-sw -NetAdapterName "<試験用NIC名>" -AllowManagementOS $false
+# 試験vNIC(管理OS用の仮想NIC)を追加する
+Add-VMNetworkAdapter -ManagementOS -Name probe -SwitchName booyaa-sw
 # 確認(Name が --vnic に指定する名前。既定 probe)
 Get-VMNetworkAdapter -ManagementOS
 ```
 
-vSwitch 名を別の名前にした場合は `--vnic <その名前>` を指定する。
+vSwitch は **test_pc_setting と共用** する(既定 `booyaa-sw`)。test_pc_setting のタグVLANの仮想NIC
+(`vEthernet (booyaa-v<VLAN ID>)`)と、probe の試験vNIC(`vEthernet (probe)`)が同じ vSwitch に同居できる。
+試験vNIC の名前を変えた場合は `--vnic <その名前>`、vSwitch の名前を変えた場合は `--switch <その名前>` を指定する。
+
+**旧版(vSwitch 名が `probe`)から移行する場合**: `policy_check setup --switch probe --action unbind` で旧 vSwitch を削除してから、
+`policy_check setup --action bind` で作り直す。
 
 ### setup（vSwitch・試験vNIC の準備と解除）
 
@@ -262,7 +268,8 @@ FortiGate には接続しない。**管理者として起動した PowerShell** 
 ```powershell
 policy_check setup                      # メニューから選ぶ
 policy_check setup --action status      # 状態の表示だけ
-policy_check setup --vnic <vSwitch名>   # 既定は probe(probe の --vnic と同じ値)
+policy_check setup --vnic <試験vNIC名>  # 既定は probe(probe の --vnic と同じ値)
+policy_check setup --switch <vSwitch名> # 既定は booyaa-sw(test_pc_setting と共用)
 ```
 
 起動すると、最初に次を表示する。
@@ -279,8 +286,8 @@ policy_check setup --vnic <vSwitch名>   # 既定は probe(probe の --vnic と�
 |---|---|
 | 状態を再確認する | 上の 2 を再表示する |
 | 無効なものを有効にする | vmms が停止していれば開始 / 試験vNIC `vEthernet (<名前>)` や物理 NIC が無効なら有効化 / `vms_pp`（Hyper-V 拡張仮想スイッチ）が無効なら有効化 / 試験vNIC が無ければ作成。**Hyper-V の機能そのものが無い場合**は、有効化のコマンドを案内する（再起動が必要なため、ツールでは行わない） |
-| 物理 NIC を選んで vSwitch にバインドする | 一覧から物理 NIC を選び、vSwitch を作成（既存なら付け替え）して試験vNIC を作る。無線(Wi-Fi/Bluetooth)と、ほかの vSwitch にバインド済みの NIC は選べない。デフォルトゲートウェイを持つ NIC（管理用の可能性）は、一覧で注意を表示する。物理 NIC 側の VLAN ID が設定されていれば未設定に戻し、`Priority & VLAN` が無効なら有効にする |
-| バインドを解除し、物理 NIC を DHCP で使える状態に戻す | vSwitch を削除し、TCP/IP を有効に、`vms_pp` を無効にして、固定 IP・デフォルトゲートウェイ・DNS を消して DHCP にする。物理 NIC 側の VLAN ID が設定されていれば未設定に戻す。最後に DHCP でアドレスを取得する（取得できなくても、DHCP サーバーが無いセグメントでは正常） |
+| 物理 NIC を選んで vSwitch にバインドする | 一覧から物理 NIC を選び、vSwitch を作成（既存なら付け替え）して試験vNIC を作る。test_pc_setting が作った vSwitch があれば、試験vNIC を追加するだけ。無線(Wi-Fi/Bluetooth)と、ほかの vSwitch にバインド済みの NIC は選べない。デフォルトゲートウェイを持つ NIC（管理用の可能性）は、一覧で注意を表示する。物理 NIC 側の VLAN ID が設定されていれば未設定に戻し、`Priority & VLAN` が無効なら有効にする |
+| バインドを解除し、物理 NIC を DHCP で使える状態に戻す | 試験vNIC を削除する。vSwitch にほかの仮想NIC（test_pc_setting の VLAN）が無ければ、vSwitch も削除し、TCP/IP を有効に、`vms_pp` を無効にして、固定 IP・デフォルトゲートウェイ・DNS を消して DHCP にする。物理 NIC 側の VLAN ID が設定されていれば未設定に戻す。DHCP は設定するだけで、アドレスの取得は待たない（試験後は LAN ケーブルを外していることが多いため） |
 
 メニューを使わずに 1 つの操作だけ行うこともできる。
 
@@ -630,7 +637,7 @@ vSwitch を削除すると試験vNIC の復元は失敗するので、順番を�
 **1. vSwitch に使っている物理 NIC を確認する**
 
 ```powershell
-Get-VMSwitch -Name probe | Select-Object Name, SwitchType, NetAdapterInterfaceDescription
+Get-VMSwitch -Name booyaa-sw | Select-Object Name, SwitchType, NetAdapterInterfaceDescription
 ```
 
 ```powershell
@@ -638,10 +645,10 @@ Get-NetAdapter | Format-Table Name, InterfaceDescription, Status
 ```
 
 **2. vSwitch を削除する**(試験vNIC `vEthernet (probe)` も一緒に削除され、物理 NIC が通常の状態に戻る。
-削除中は数秒間ネットワークが切れることがある)
+test_pc_setting の VLAN の仮想NICも消えるので注意。削除中は数秒間ネットワークが切れることがある)
 
 ```powershell
-Remove-VMSwitch -Name probe -Force
+Remove-VMSwitch -Name booyaa-sw -Force
 ```
 
 **3. 物理 NIC に TCP/IP が割り当て直されたことを確認する**

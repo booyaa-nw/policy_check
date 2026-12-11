@@ -29,7 +29,9 @@ from policy_check.setup.hostnet import (
 
 logger = logging.getLogger("policy_check.setup")
 
-DEFAULT_NAME = "probe"
+DEFAULT_NAME = "probe"  # 試験vNIC の名前(probe の --vnic と同じ値)
+# vSwitch の名前. test_pc_setting と共用する(タグVLANの仮想NICと試験vNICが同じ vSwitch に同居できる)
+DEFAULT_SWITCH = "booyaa-sw"
 ACTIONS = ("status", "enable", "bind", "unbind")
 
 DESCRIPTION = (
@@ -52,7 +54,9 @@ EPILOG = (
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--vnic", "--name", dest="vnic", default=DEFAULT_NAME,
-                        help=f"vSwitch名(同じ名前の試験vNICが作られる。probe の --vnic と同じ値, default: {DEFAULT_NAME})")
+                        help=f"試験vNICの名前(probe の --vnic と同じ値, default: {DEFAULT_NAME})")
+    parser.add_argument("--switch", default=DEFAULT_SWITCH,
+                        help=f"vSwitch名(test_pc_setting と共用, default: {DEFAULT_SWITCH})")
     parser.add_argument("--action", choices=ACTIONS,
                         help="メニューを使わず、この操作だけを行う"
                              "(status=状態表示, enable=無効なものの有効化, bind=NICのバインド, unbind=解除と初期化)")
@@ -105,7 +109,7 @@ def _nic_line(n: NicInfo, snap: Snapshot) -> str:
     return f"{n.name}  {n.status}  {n.description}{bound}  ({ip})"
 
 
-def format_status(snap: Snapshot, name: str) -> list[str]:
+def format_status(snap: Snapshot, name: str, vnic: str) -> list[str]:
     lines = ["[Hyper-V]"]
     if not snap.hyperv_cmdlets:
         lines.append("  管理コマンド: なし(Hyper-V が有効になっていません)")
@@ -121,15 +125,23 @@ def format_status(snap: Snapshot, name: str) -> list[str]:
         others = [s.name for s in snap.switches]
         if others:
             lines.append(f"  (ほかの vSwitch: {', '.join(others)})")
+        if vnic in snap.mgmt_vnics:
+            lines.append(f"  (試験vNIC「{vnic}」は vSwitch「{snap.mgmt_vnics[vnic]}」につながっています)")
     else:
         nic = snap.nic_of_switch(sw)
         bound = f"{nic.name} ({nic.description})" if nic else (sw.description or "なし")
         lines.append(f"  あり: {sw.switch_type} / バインド先の物理NIC: {bound}")
-        alias = snap.veth_alias(name)
-        if name in snap.mgmt_vnics:
+        alias = snap.veth_alias(vnic)
+        on = snap.mgmt_vnics.get(vnic)
+        if on == name:
             lines.append(f"  試験vNIC「{alias}」: あり({snap.veth.get(alias, '状態不明')})")
+        elif on:
+            lines.append(f"  試験vNIC「{alias}」: 別の vSwitch「{on}」につながっています")
         else:
             lines.append(f"  試験vNIC「{alias}」: なし")
+        others = sorted(v for v, s in snap.mgmt_vnics.items() if s == name and v != vnic)
+        if others:
+            lines.append(f"  ほかの仮想NIC: {', '.join(others)}")
     lines.append("[物理NIC]")
     if not snap.nics:
         lines.append("  なし")
@@ -169,9 +181,10 @@ class ConsoleIO:
 # ----------------------------------------------------------------------
 class SetupSession:
     def __init__(self, host: WinHost, name: str, io: IO, *, assume_yes: bool = False,
-                 interactive: bool = True) -> None:
+                 interactive: bool = True, vnic: str = DEFAULT_NAME) -> None:
         self.host = host
-        self.name = name
+        self.name = name  # vSwitch 名
+        self.vnic = vnic
         self.io = io
         self.assume_yes = assume_yes
         self.interactive = interactive
@@ -187,7 +200,7 @@ class SetupSession:
             return False
         if show:
             self.io.say()
-            for line in format_status(self.snap, self.name):
+            for line in format_status(self.snap, self.name, self.vnic):
                 self.io.say(line)
         return True
 
@@ -230,7 +243,7 @@ class SetupSession:
 
     # --- 有効化 ---------------------------------------------------------
     def do_enable(self) -> int:
-        issues = diagnose(self.snap, self.name)
+        issues = diagnose(self.snap, self.name, self.vnic)
         if not issues:
             self.io.say("無効になっているものはありません。")
             return EXIT_OK
@@ -277,7 +290,7 @@ class SetupSession:
             self.io.say("  → 一覧の番号を入力してください")
 
     def do_bind(self, nic_name: str | None = None) -> int:
-        fatal = [i for i in diagnose(self.snap, self.name) if i.fatal]
+        fatal = [i for i in diagnose(self.snap, self.name, self.vnic) if i.fatal]
         if fatal:
             self._show_issues(fatal)
             if any(i.step is not None for i in fatal):
@@ -298,7 +311,7 @@ class SetupSession:
             if picked is None:
                 return EXIT_ABORTED
             nic = picked
-        steps = plan_bind(self.snap, nic, self.name)
+        steps = plan_bind(self.snap, nic, self.name, self.vnic)
         if not steps:
             self.io.say(f"vSwitch「{self.name}」は、すでに「{nic.name}」にバインドされています(変更不要)。")
             return EXIT_OK
@@ -339,9 +352,9 @@ class SetupSession:
             other = self.snap.switch_of_nic(nic)
             if other is not None and other.name != self.name:
                 self.io.say(f"[エラー] 「{nic.name}」は vSwitch「{other.name}」にバインドされています。"
-                            f"--vnic {other.name} を指定してください")
+                            f"--switch {other.name} を指定してください")
                 return EXIT_INPUT
-        steps = plan_unbind(self.snap, self.name, nic)
+        steps = plan_unbind(self.snap, self.name, nic, self.vnic)
         if not steps:
             self.io.say("解除する vSwitch も、初期化する物理NICもありません。")
             return EXIT_OK
@@ -354,10 +367,8 @@ class SetupSession:
             notes.append(f"※ 現在の「{nic.name}」の設定(控え): {now}{gw}")
         if not self.confirm("バインドを解除し、物理NICを DHCP で使える状態に戻します。", steps, "\n".join(notes)):
             return EXIT_ABORTED
-        ok, ignored = self.execute(steps)
+        ok, _ = self.execute(steps)
         self.refresh()
-        if ok and any("取得" in d for d in ignored):
-            self.io.say("DHCP からアドレスを取得できませんでした。接続先に DHCP サーバーが無い場合は、この結果で正常です。")
         return EXIT_OK if ok else EXIT_WARN
 
     # --- メニュー -------------------------------------------------------
@@ -369,7 +380,7 @@ class SetupSession:
         for line in format_driver_warning(self.snap):
             self.io.say(line)
         self.io.say()
-        for line in format_status(self.snap, self.name):
+        for line in format_status(self.snap, self.name, self.vnic):
             self.io.say(line)
 
         if action == "status" or (action is None and not self.interactive):
@@ -419,6 +430,6 @@ def run(args: argparse.Namespace) -> int:
     if not is_admin():
         logger.error("管理者権限がありません。管理者として起動したPowerShellから実行してください")
         return EXIT_PRECHECK
-    session = SetupSession(WinHost(args.vnic), args.vnic, ConsoleIO(), assume_yes=args.yes,
-                           interactive=sys.stdin.isatty())
+    session = SetupSession(WinHost(args.vnic), args.switch, ConsoleIO(), assume_yes=args.yes,
+                           interactive=sys.stdin.isatty(), vnic=args.vnic)
     return session.run(args.action, args.nic)
